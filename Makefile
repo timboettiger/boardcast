@@ -11,6 +11,9 @@
 #   make uninstall      # remove binary + services
 #   make docker-hub     # build Docker image for hub
 #   make docker-leaf    # build Docker image for leaf
+#   make mac            # classic Mac OS leaf app (68k, System 7) with Retro68
+#   make mac-test       # host test of the classic Mac leaf against a real hub
+#   make image-test     # the picture code against zlib and Pillow (python3 + Pillow)
 #   make clean
 #
 # Overridable vars:
@@ -73,7 +76,7 @@ DOCKER_TAG    ?= boardcast
 
 .PHONY: all darwin linux mingw msvc clean debug release \
         install install-bin install-services uninstall \
-        enable-linux start-linux enable-macos docker-hub docker-leaf
+        enable-linux start-linux enable-macos docker-hub docker-leaf mac mac-test image-test
 
 all: $(DEFAULT)
 
@@ -178,6 +181,39 @@ docker-hub:
 docker-leaf:
 	docker build -t $(DOCKER_TAG):leaf --build-arg ROLE=leaf -f $(DOCKER_FILE) .
 
+# ---- Classic Mac OS (68k, System 7) ----
+# The leaf app in packaging/macintosh, built with Retro68:
+#   make mac RETRO68=path/to/Retro68-build
+# gives build/mac/Boardcast.dsk (disk image), .bin (MacBinary) and .APPL.
+RETRO68    ?= $(HOME)/Documents/Github/Retro68-build
+MAC_DIR    := packaging/macintosh
+MAC_BUILD  := build/mac
+MAC_TEST_PORT ?= 33999
+
+mac:
+	cmake -S $(MAC_DIR) -B $(MAC_BUILD) \
+	  -DCMAKE_TOOLCHAIN_FILE=$(RETRO68)/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake
+	cmake --build $(MAC_BUILD)
+
+# Runs the Mac leaf's protocol and text code against a real hub on this host.
+# The hub gets an empty PATH, so it cannot touch this machine's clipboard.
+mac-test: $(BIN)
+	@mkdir -p build
+	$(CC) -std=c99 -Wall -Wextra -O2 -o $(MAC_BUILD)-test $(MAC_DIR)/test/test_mac.c \
+	  $(MAC_DIR)/bc_leaf.c $(MAC_DIR)/bc_text.c
+	@PATH=/var/empty ./$(BIN) hub://127.0.0.1:$(MAC_TEST_PORT) >/dev/null 2>&1 & hub=$$!; \
+	sleep 1; ./$(MAC_BUILD)-test $(MAC_TEST_PORT); rc=$$?; kill $$hub; exit $$rc
+
+# The picture code (deflate, PNG, shrinking, dithering) against zlib and
+# Pillow; on macOS also pictures through a hub to a real leaf, which uses a
+# pasteboard of its own, so this machine's clipboard stays untouched.
+MAC_IMG_SRC := $(MAC_DIR)/bc_inflate.c $(MAC_DIR)/bc_deflate.c $(MAC_DIR)/bc_png.c $(MAC_DIR)/bc_scale.c
+image-test: $(BIN)
+	@mkdir -p build
+	$(CC) -std=c99 -Wall -Wextra -O2 -o build/codec_tool $(MAC_DIR)/test/codec_tool.c $(MAC_IMG_SRC)
+	python3 $(MAC_DIR)/test/test_images.py build/codec_tool build/image-test
+	@if [ "$(UNAME_S)" = "Darwin" ]; then python3 $(MAC_DIR)/test/test_hub_images.py ./$(BIN) build/image-test; fi
+
 # ---- Convenience ----
 debug:
 	$(MAKE) CFLAGS="-O0 -g" $(DEFAULT)
@@ -187,3 +223,4 @@ release:
 
 clean:
 	$(RM) $(OBJS) $(MSVC_OBJS) $(BIN_DARWIN) $(BIN_LINUX) $(BIN_MINGW) $(BIN_MSVC)
+	$(RM) -r $(MAC_BUILD) $(MAC_BUILD)-test build/codec_tool build/image-test

@@ -41,6 +41,7 @@
 *   - MT_JOIN  (SYS)  : LEAF -> HUB, payload length = 0
 *   - MT_HELO  (SYS)  : HUB  -> LEAF, payload = 2 bytes (assigned SID)
 *   - MT_PAYLOAD(DATA): clipboard content (text), length up to 16777215 bytes
+*   - MT_IMAGE(DATA)  : clipboard picture as PNG, sent when the clipboard holds no text
 *   - MT_OKOK  (SYS)  : optional ACK, payload = ASCII checksum of last payload
 *   - MT_UPDT/MT_IDNT/MT_QUIT etc. as implemented
 *
@@ -164,7 +165,7 @@ static void msleep(unsigned ms){
 #define PROTO_VER 1
 #define FLAG_SYS  0x01
 
-enum MsgType { MT_PAYLOAD=0, MT_OKOK=1, MT_JOIN=2, MT_HELO=3, MT_QUIT=4, MT_UPDT=5, MT_IDNT=6, MT_RKEY=7, MT_PKEY=8 };
+enum MsgType { MT_PAYLOAD=0, MT_OKOK=1, MT_JOIN=2, MT_HELO=3, MT_QUIT=4, MT_UPDT=5, MT_IDNT=6, MT_RKEY=7, MT_PKEY=8, MT_IMAGE=9 };
 
 /* OS codes (lower nibble of byte1) */
 #define OS_LINUX          1
@@ -196,6 +197,7 @@ static void debug_print_frame(const char *who, unsigned char ver, unsigned char 
     /* Message type names */
     switch (mtype) {
         case MT_PAYLOAD: type_name = "DATA"; break;
+        case MT_IMAGE:   type_name = "IMAG"; break;
         case MT_OKOK:    type_name = "OKOK"; break;
         case MT_JOIN:    type_name = "JOIN"; break;
         case MT_HELO:    type_name = "HELO"; break;
@@ -315,6 +317,8 @@ static int recv_frame(sock_t s, unsigned char *ver, unsigned char *flags,
 /* ====== Clipboard abstraction ====== */
 static char *clip_read(size_t *out_len);
 static int   clip_write(const char *data, size_t len);
+static char *clip_read_image(size_t *out_len);   /* PNG, or NULL */
+static int   clip_write_image(const char *png, size_t len);
 static void notify_user_clip(const char *msg){ if (!g_debug && g_verbose && msg) { clip_write(msg, strlen(msg)); } }
 
 #ifdef CLASSIC_MAC
@@ -329,6 +333,9 @@ static char *clip_read(size_t *out_len) {
     memcpy(buf, *h, (size_t)scrapSize); *out_len = (size_t)scrapSize; HUnlock(h); DisposeHandle(h); return buf; }
 }
 static int clip_write(const char *data, size_t len) { OSErr err; ZeroScrap(); err = PutScrap((long)len, 'TEXT', (Ptr)data); return (err == noErr) ? 0 : -1; }
+/* Pictures on classic Mac OS: see packaging/macintosh (this build has none) */
+static char *clip_read_image(size_t *out_len) { *out_len = 0; return NULL; }
+static int clip_write_image(const char *png, size_t len) { (void)png; (void)len; return -1; }
 #elif defined(_WIN32)
 /* Windows */
 #  include <windows.h>
@@ -339,6 +346,9 @@ static char *clip_read(size_t *out_len) {
     memcpy(buf,p,n); *out_len=(size_t)n; GlobalUnlock(h); CloseClipboard(); return buf; }
 }
 static int clip_write(const char *data, size_t len){ HGLOBAL h; char *p; if(!OpenClipboard(NULL)) return -1; EmptyClipboard(); h=GlobalAlloc(GMEM_MOVEABLE,len+1); if(!h){ CloseClipboard(); return -1; } p=(char*)GlobalLock(h); memcpy(p,data,len); p[len]='\0'; GlobalUnlock(h); SetClipboardData(CF_TEXT,h); CloseClipboard(); return 0; }
+/* Pictures on Windows would need a PNG codec for CF_DIB: not yet */
+static char *clip_read_image(size_t *out_len) { *out_len = 0; return NULL; }
+static int clip_write_image(const char *png, size_t len) { (void)png; (void)len; return -1; }
 #else
 /* POSIX/macOS/Wayland/X11 via CLI tools */
 static int can_run(const char *cmd)
@@ -361,6 +371,55 @@ static int clip_write(const char *data,size_t len){
 # endif
     if(is_wayland() && can_run("wl-copy")) return write_via_popen("wl-copy",data,len);
     if(can_run("xclip")) return write_via_popen("xclip -selection clipboard -in",data,len);
+    return -1;
+}
+
+/* ---- pictures (PNG) ----
+ * macOS: osascript runs a little JavaScript for Automation against
+ * NSPasteboard (PNG as is, TIFF converted to PNG). BOARDCAST_PASTEBOARD names
+ * another pasteboard than the general one (for tests). Linux: wl-paste/wl-copy
+ * or xclip with the type image/png. */
+static int has_type(const char *cmd, const char *type){ size_t n=0; char *t=read_via_popen(cmd,&n); int ok=0; if(t){ char *z=(char*)realloc(t,n+1); if(z){ t=z; t[n]='\0'; ok=strstr(t,type)!=NULL; } free(t);} return ok; }
+# ifdef PLATFORM_DARWIN
+#  define JXA_BOARD "var pb=a[1]?$.NSPasteboard.pasteboardWithName(a[1]):$.NSPasteboard.generalPasteboard;"
+static const char *jxa_read = "ObjC.import(\"AppKit\");function run(a){" JXA_BOARD
+    "var d=pb.dataForType(\"public.png\");if(d.isNil()){var t=pb.dataForType(\"public.tiff\");if(t.isNil())return \"none\";"
+    "var r=$.NSBitmapImageRep.imageRepWithData(t);if(r.isNil())return \"none\";"
+    "d=r.representationUsingTypeProperties(4,$.NSDictionary.dictionary);}"
+    "return d.writeToFileAtomically(a[0],true)?\"ok\":\"fail\";}";
+static const char *jxa_write = "ObjC.import(\"AppKit\");function run(a){" JXA_BOARD
+    "var d=$.NSData.dataWithContentsOfFile(a[0]);if(d.isNil())return \"fail\";"
+    "pb.clearContents;return pb.setDataForType(d,\"public.png\")?\"ok\":\"fail\";}";
+static void tmp_png(char *out, size_t size){ static unsigned n=0; const char *d=getenv("TMPDIR"); snprintf(out,size,"%s/boardcast-%ld-%u.png",(d&&d[0])?d:"/tmp",(long)getpid(),n++); }
+static int run_jxa(const char *script, const char *file){
+    char cmd[2048], res[16]; const char *board=getenv("BOARDCAST_PASTEBOARD"); FILE *fp; int ok=0;
+    snprintf(cmd,sizeof(cmd),"osascript -l JavaScript -e '%s' '%s' '%s' 2>/dev/null",script,file,(board&&board[0])?board:"");
+    fp=popen(cmd,"r"); if(!fp) return 0;
+    if(fgets(res,(int)sizeof(res),fp)!=NULL) ok=strncmp(res,"ok",2)==0;
+    pclose(fp); return ok;
+}
+# endif
+static char *clip_read_image(size_t *out_len){
+    *out_len=0;
+# ifdef PLATFORM_DARWIN
+    if(can_run("osascript")){ char f[512]; char *buf=NULL; tmp_png(f,sizeof(f));
+        if(run_jxa(jxa_read,f)){ FILE *fp=fopen(f,"rb"); if(fp){ long n; fseek(fp,0,SEEK_END); n=ftell(fp); fseek(fp,0,SEEK_SET);
+            if(n>0 && (buf=(char*)malloc((size_t)n))!=NULL && fread(buf,1,(size_t)n,fp)==(size_t)n) *out_len=(size_t)n; else { free(buf); buf=NULL; }
+            fclose(fp); } }
+        remove(f); return buf; }
+# endif
+    if(is_wayland() && can_run("wl-paste")){ if(has_type("wl-paste --list-types 2>/dev/null","image/png")) return read_via_popen("wl-paste --type image/png 2>/dev/null",out_len); return NULL; }
+    if(can_run("xclip")){ if(has_type("xclip -selection clipboard -t TARGETS -out 2>/dev/null","image/png")) return read_via_popen("xclip -selection clipboard -t image/png -out 2>/dev/null",out_len); }
+    return NULL;
+}
+static int clip_write_image(const char *png, size_t len){
+# ifdef PLATFORM_DARWIN
+    if(can_run("osascript")){ char f[512]; FILE *fp; int ok=0; tmp_png(f,sizeof(f)); fp=fopen(f,"wb");
+        if(fp){ ok=fwrite(png,1,len,fp)==len; fclose(fp); if(ok) ok=run_jxa(jxa_write,f); }
+        remove(f); return ok?0:-1; }
+# endif
+    if(is_wayland() && can_run("wl-copy")) return write_via_popen("wl-copy --type image/png",png,len);
+    if(can_run("xclip")) return write_via_popen("xclip -selection clipboard -t image/png -in",png,len);
     return -1;
 }
 #endif
@@ -473,7 +532,7 @@ static void print_payload(const char *data, size_t len) {
 }
 
 static int run_server_bind_ip(const char *bind_ip, unsigned short bind_port){
-    sock_t ls; unsigned short port=0; struct client cli[MAX_CLIENTS]; int i; char *last=NULL; size_t last_len=0; unsigned long last_ck=0; sock_t ucast=INVALID_SOCKET; unsigned last_cast = 0; char adv_ip[64]; unsigned char oscode = detect_os_nibble();
+    sock_t ls; unsigned short port=0; struct client cli[MAX_CLIENTS]; int i; char *last=NULL; size_t last_len=0; unsigned long last_ck=0; unsigned long last_img_ck=0; size_t last_img_len=0; sock_t ucast=INVALID_SOCKET; unsigned last_cast = 0; char adv_ip[64]; unsigned char oscode = detect_os_nibble();
 
     for(i=0;i<MAX_CLIENTS;++i){ cli[i].s=INVALID_SOCKET; cli[i].alive=0; cli[i].sid=SID_NONE; }
 
@@ -521,8 +580,21 @@ static int run_server_bind_ip(const char *bind_ip, unsigned short bind_port){
                     for(i=0;i<MAX_CLIENTS;++i){ if(cli[i].alive){ unsigned int plen = (blen>0xFFFFFFU)?0xFFFFFFU:(unsigned int)blen; (void)send_frame(cli[i].s, 0, MT_PAYLOAD, oscode, g_sid, buf, plen); } }
                     if (last) free(last);
                     last = buf; last_len = blen; last_ck = ck; buf = NULL;
+                    last_img_ck = 0; last_img_len = 0;      /* the next picture is news again */
                 }
             } else if(!buf && g_verbose && !g_debug){ notify_user_clip("error accessing local clipboard"); }
+            if(!buf || blen==0){                           /* no text: perhaps a picture */
+                size_t ilen=0; char *img=clip_read_image(&ilen);
+                if(img && ilen>0){ unsigned long ick=checksum((const unsigned char*)img,ilen);
+                    if(ick!=last_img_ck || ilen!=last_img_len){
+                        unsigned int plen=(ilen>0xFFFFFFU)?0xFFFFFFU:(unsigned int)ilen;
+                        if (g_debug) fprintf(stderr, "[debug] hub: clipboard picture changed, broadcasting %lu bytes\n", (unsigned long)ilen);
+                        for(i=0;i<MAX_CLIENTS;++i){ if(cli[i].alive) (void)send_frame(cli[i].s, 0, MT_IMAGE, oscode, g_sid, img, plen); }
+                        last_img_ck=ick; last_img_len=ilen;
+                        if (last) { free(last); last=NULL; } last_len=0; last_ck=0;   /* the next text is news again */
+                    } }
+                if(img) free(img);
+            }
             if(buf) free(buf);
         }
 
@@ -571,8 +643,20 @@ static int run_server_bind_ip(const char *bind_ip, unsigned short bind_port){
                         last = pl; last_len = plen;
                         last_ck = checksum((const unsigned char*)last, last_len);
                         pl = NULL;
+                        last_img_ck = 0; last_img_len = 0;
                         { char ackbuf[32]; sprintf(ackbuf, "%08lX", (unsigned long)last_ck); (void)send_frame(cli[i].s, 1, MT_OKOK, oscode, g_sid, ackbuf, (unsigned int)strlen(ackbuf)); }
                         { int j; for(j=0;j<MAX_CLIENTS;++j){ if(cli[j].alive && j!=i) (void)send_frame(cli[j].s, 0, MT_PAYLOAD, oscode, g_sid, last, (unsigned int)last_len); } }
+                    }
+                }
+                else if (!(flags & FLAG_SYS) && mtype == MT_IMAGE) {
+                    if (pl && plen > 0) {
+                        unsigned long ick = checksum((const unsigned char*)pl, plen);
+                        if (g_debug) fprintf(stderr, "[debug] hub: received a picture (%u bytes)\n", (unsigned)plen);
+                        clip_write_image(pl, plen);
+                        last_img_ck = ick; last_img_len = plen;
+                        if (last) { free(last); last = NULL; } last_len = 0; last_ck = 0;
+                        { char ackbuf[32]; sprintf(ackbuf, "%08lX", ick & 0xFFFFFFFFUL); (void)send_frame(cli[i].s, 1, MT_OKOK, oscode, g_sid, ackbuf, (unsigned int)strlen(ackbuf)); }
+                        { int j; for(j=0;j<MAX_CLIENTS;++j){ if(cli[j].alive && j!=i) (void)send_frame(cli[j].s, 0, MT_IMAGE, oscode, g_sid, pl, plen); } }
                     }
                 }
                 else if ((flags & FLAG_SYS) && mtype == MT_UPDT) {
@@ -679,7 +763,7 @@ reconnect_start:
     else { fprintf(stderr, "[error] leaf: joining hub failed."); print_sid_hex(g_sid); }
 
     {
-        char *last=NULL; size_t last_len=0; unsigned long last_ck=0;
+        char *last=NULL; size_t last_len=0; unsigned long last_ck=0; unsigned long last_img_ck=0; size_t last_img_len=0;
         { size_t blen_seed=0; char *buf_seed=clip_read(&blen_seed); if (buf_seed && blen_seed>0) { last = buf_seed; last_len=blen_seed; last_ck=checksum((const unsigned char*)last,last_len); if (g_debug) fprintf(stderr, "[debug] leaf: seeded last from clipboard (%lu bytes)\n", (unsigned long)last_len); } }
 
         for(;;){
@@ -690,8 +774,22 @@ reconnect_start:
                     if (g_debug) { fprintf(stderr, "[debug] leaf: clipboard changed, sending %lu bytes to hub: ", (unsigned long)blen); print_payload(buf, blen); }
                     { unsigned int plen = (blen>0xFFFFFFU)?0xFFFFFFU:(unsigned int)blen; if (send_frame(s, 0, MT_PAYLOAD, oscode, g_sid, buf, plen)!=0){ if(buf) free(buf); notify_user_clip("connection to boardcast hub lost"); break; } }
                     if (last) { free(last); } last = buf; last_len = blen; last_ck = ck; buf = NULL; blen = 0;
+                    last_img_ck = 0; last_img_len = 0;
                 }
             } else if(!buf && g_verbose && !g_debug) { notify_user_clip("error accessing local clipboard"); }
+            if(!buf || blen==0){                           /* no text: perhaps a picture */
+                size_t ilen=0; char *img=clip_read_image(&ilen); int lost=0;
+                if(img && ilen>0){ unsigned long ick=checksum((const unsigned char*)img,ilen);
+                    if(ick!=last_img_ck || ilen!=last_img_len){
+                        unsigned int plen=(ilen>0xFFFFFFU)?0xFFFFFFU:(unsigned int)ilen;
+                        if (g_debug) fprintf(stderr, "[debug] leaf: clipboard picture changed, sending %lu bytes to hub\n", (unsigned long)ilen);
+                        if (send_frame(s, 0, MT_IMAGE, oscode, g_sid, img, plen)!=0) lost=1;
+                        last_img_ck=ick; last_img_len=ilen;
+                        if (last) { free(last); last=NULL; } last_len=0; last_ck=0;
+                    } }
+                if(img) free(img);
+                if(lost){ if(buf) free(buf); notify_user_clip("connection to boardcast hub lost"); break; }
+            }
             if(buf) free(buf);
 
             FD_ZERO(&rfds); FD_SET(s,&rfds); tv.tv_sec=HEARTBEAT_SEC; tv.tv_usec=0; nf=select(maxfd+1,&rfds,NULL,NULL,&tv);
@@ -705,14 +803,27 @@ reconnect_start:
                         last = rbuf; last_len = rlen;
                         last_ck = checksum((const unsigned char*)last, last_len);
                         rbuf = NULL;
+                        last_img_ck = 0; last_img_len = 0;
                         { char ackbuf[32]; sprintf(ackbuf, "%08lX", (unsigned long)last_ck); (void)send_frame(s, 1, MT_OKOK, oscode, g_sid, ackbuf, (unsigned int)strlen(ackbuf)); }
+                    }
+                }
+                else if (!(flags & FLAG_SYS) && mtype == MT_IMAGE) {
+                    if (rbuf && rlen>0){
+                        unsigned long ick = checksum((const unsigned char*)rbuf, rlen);
+                        if (g_debug) fprintf(stderr, "[debug] leaf: received a picture (%u bytes) from hub\n", (unsigned)rlen);
+                        clip_write_image(rbuf, rlen);
+                        last_img_ck = ick; last_img_len = rlen;
+                        if (last) { free(last); last = NULL; } last_len = 0; last_ck = 0;
+                        { char ackbuf[32]; sprintf(ackbuf, "%08lX", ick & 0xFFFFFFFFUL); (void)send_frame(s, 1, MT_OKOK, oscode, g_sid, ackbuf, (unsigned int)strlen(ackbuf)); }
                     }
                 }
                 else if ((flags & FLAG_SYS) && mtype == MT_HELO) {
                     /* possible late/duplicate HELO without payload -> ignore */
                 }
                 else if ((flags & FLAG_SYS) && mtype == MT_UPDT) {
-                    size_t cur_len=0; char *cur=clip_read(&cur_len); if (cur && cur_len>0) { unsigned int plen = (cur_len>0xFFFFFFU)?0xFFFFFFU:(unsigned int)cur_len; (void)send_frame(s, 0, MT_PAYLOAD, oscode, g_sid, cur, plen); } if (cur) free(cur);
+                    size_t cur_len=0; char *cur=clip_read(&cur_len); if (cur && cur_len>0) { unsigned int plen = (cur_len>0xFFFFFFU)?0xFFFFFFU:(unsigned int)cur_len; (void)send_frame(s, 0, MT_PAYLOAD, oscode, g_sid, cur, plen); }
+                    else { size_t ilen=0; char *img=clip_read_image(&ilen); if (img && ilen>0) (void)send_frame(s, 0, MT_IMAGE, oscode, g_sid, img, (unsigned int)((ilen>0xFFFFFFU)?0xFFFFFFU:ilen)); if (img) free(img); }
+                    if (cur) free(cur);
                 }
                 else if ((flags & FLAG_SYS) && mtype == MT_IDNT) {
                     /* Re-send JOIN without payload */ (void)send_frame(s, 1, MT_JOIN, oscode, g_sid, NULL, 0);

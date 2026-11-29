@@ -28,7 +28,7 @@ The implementation is single-threaded, uses BSD sockets, and is one C source fil
 - Portable ANSI C (C89) - **no external libs**
 - **Auto-discovery** of hubs via UDP broadcast (configurable)
 - **Auto-reconnect** with exponential backoff (`-r N`)
-- **Text-only** sync (no images/files)
+- **Text and pictures**: text, and pictures as PNG when the clipboard holds no text (macOS, Linux and classic Mac OS; Windows text only); no files
 - **No encryption** (intended for trusted local networks)
 - One tiny C file + portable Makefile
 - Helpful **debug** mode; **verbose** mode surfaces user messages via the clipboard
@@ -226,6 +226,99 @@ Clean:
 make clean
 ```
 
+### Classic Mac OS (68k, System 7)
+
+A classic Mac has no command line and no BSD sockets, so it gets its own
+leaf in `packaging/macintosh/`, speaking the same wire protocol over
+**MacTCP**. It needs System 7 with MacTCP, or Open Transport with its MacTCP
+compatibility, and runs on any 68k Mac (plain 68000 code). The hub runs on a
+modern machine.
+
+Build it with [Retro68](https://github.com/autc04/Retro68):
+
+```bash
+make mac RETRO68=path/to/Retro68-build
+```
+
+`build/mac/Boardcast-System7.dsk` (an 800K disk image) holds three parts,
+each with the Boardcast icon (a clipboard sending waves,
+`packaging/macintosh/icon/make_icon.py`):
+
+| Part | What it is | Use it when |
+|------|------------|-------------|
+| **Boardcast** | the app with a status window | you want to see and set things |
+| **Boardcast Background** | the same leaf as a background-only app: no window, no menu | it should simply run, e.g. from Startup Items |
+| **Boardcast Strip** | a Control Strip module (System 7.5 and later; put it in System Folder:Control Strip Modules and restart) | you want an icon with status and commands |
+
+Only one of the two apps runs at a time. Both join the hub that
+**File > Connect to Hub…** saved as `IP:port` in `Boardcast Prefs` (Preferences
+folder), or, with no address saved, wait for a hub's beacon and join the
+first one (start the hub with `--cast`). They reconnect on their own.
+
+- **Boardcast**: its close box only hides the window; the app keeps running
+  and shows in the Application menu at the right of the menu bar, where
+  choosing it brings the window back (as does **File > Show Status Window**).
+  **File > Hide Window at Startup** starts it that way.
+- **Boardcast Background**: configure the hub with Boardcast first, then quit
+  Boardcast and start Boardcast Background instead. Problems (no MacTCP) show
+  as a notification.
+- **Boardcast Strip**: the icon is full while connected, dimmed while it
+  searches or waits, and offline while no Boardcast runs. A click shows the
+  status and offers Find Hub Automatically, Reconnect, Show Boardcast and
+  Quit Boardcast. The apps publish their status for it through Gestalt
+  selector `'BcSs'` (a block in the system heap, `bc_shared.h`).
+
+Text is converted on the way: the Mac's Mac Roman with CR line ends becomes
+UTF-8 with LF on the wire and back; characters Mac Roman lacks arrive as `?`.
+Text over 64 KB is skipped on the Mac.
+
+**Pictures** go as PNG on the wire and as `'PICT'` on the Mac's scrap; the
+Mac converts with QuickDraw and its own PNG code (no libraries):
+
+- A picture that arrives is shrunk to fit 512×384 and drawn in thousands of
+  colours (a 16-bit GWorld) on a Mac with 32-bit QuickDraw (a colour Mac
+  with System 7), or dithered to black and white on a Mac Plus, SE or
+  Classic, or when memory is short. PNGs over 4 MB, and interlaced ones,
+  are skipped.
+- A picture copied on the Mac (a `'PICT'` with no text beside it) is drawn
+  at up to 640×480 and sent as PNG, in colour or black and white likewise.
+- Pictures need memory: Boardcast asks for 2.5 MB (Get Info > Memory) and
+  uses temporary memory where the system has some. The log says when a
+  picture could not be shown or sent, and why.
+
+An app that is frontmost when text or a picture arrives may only see it once
+you switch away and back, as usual for the classic scrap.
+
+`make mac-test` runs the Mac leaf's protocol and text code on the host
+against a real hub (no Mac needed); `make image-test` checks the image code
+(deflate, PNG, shrinking, dithering) against zlib and Pillow and, on macOS,
+sends pictures through a hub to a real `boardcast leaf` that uses a
+pasteboard of its own (Python 3 with Pillow needed).
+
+For a test in an emulator without an Apple ROM, use
+[Executor 2000](https://github.com/autc04/executor) (it has a MacTCP driver,
+TCP only, so no hub discovery there). Configuring with
+`-DBOARDCAST_SELFTEST=127.0.0.1:33999` builds `BoardcastSelfTest`,
+`BoardcastBackgroundSelfTest` and `BoardcastSelfTestBW` (acting like a Mac
+without colour), which join that hub and copy a text and, 20 s later, a
+drawing by themselves; `packaging/macintosh/test/peer_selftest.c`
+is the other end and checks both directions:
+
+```bash
+cmake -S packaging/macintosh -B build/mac -DBOARDCAST_SELFTEST=127.0.0.1:33999 \
+  -DCMAKE_TOOLCHAIN_FILE=$RETRO68/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake
+cmake --build build/mac
+PATH=/var/empty ./boardcast hub://127.0.0.1:33999 &
+executor --headless build/mac/BoardcastSelfTest.APPL &
+cc -o build/peer_selftest packaging/macintosh/test/peer_selftest.c \
+  packaging/macintosh/bc_leaf.c packaging/macintosh/bc_text.c
+./build/peer_selftest 33999
+```
+
+Executor (as of November 2026) returns an empty scrap from every `GetScrap`
+unless its `VideoDriver::getScrap` fallback in `src/vdriver/vdriver.cpp`
+returns `-1` instead of `0`; patch that line for the test.
+
 ---
 
 ## Usage
@@ -318,7 +411,8 @@ All messages are sent over TCP and have this frame layout:
 
 | Message Type | Category | Payload                  | Description                      |
 |--------------|----------|--------------------------|----------------------------------|
-| `MT_PAYLOAD` | `DATA`   | **n bytes** (plain text) | only data transport              |
+| `MT_PAYLOAD` | `DATA`   | **n bytes** (plain text) | clipboard text (UTF-8)           |
+| `MT_IMAGE`   | `DATA`   | **n bytes** (PNG)        | clipboard picture, type 9        |
 | `MT_JOIN`    | `COMM`   | `NULL`                   | requests hub join and leaf id    |
 | `MT_HELO`    | `COMM`   | **2 bytes** (big-endian) | ACK of JOIN, contains leaf id    |
 | `MT_OKOK`    | `COMM`   | checksum                 | hex checksum of the last payload |
@@ -446,13 +540,14 @@ t=0s   t=1s   t=2s   t=4s   t=8s   ...   (cap ~60s)
 - **Hub**
   - Prints its own **ID** and a **connect URI** at startup.
   - Mirrors its local clipboard to connected leaves.
-  - Rebroadcasts leaf `MT_PAYLOAD` messages to all other leaves.
+  - Rebroadcasts leaf `MT_PAYLOAD` and `MT_IMAGE` messages to all other leaves.
   - Sends UDP discovery beacons while `--cast` is enabled.
 
 - **Leaf**
   - Prints its assigned **ID** (hex) after `HELO`.
-  - Watches local clipboard and sends changes via `MT_PAYLOAD`.
-  - On incoming `MT_PAYLOAD`, writes to the local clipboard and ACKs with `MT_OKOK` (checksum).
+  - Watches local clipboard and sends changes via `MT_PAYLOAD`, or a picture via `MT_IMAGE` when it holds no text.
+  - On incoming `MT_PAYLOAD` or `MT_IMAGE`, writes to the local clipboard and ACKs with `MT_OKOK` (checksum).
+  - Answers `MT_UPDT` with its clipboard: the text, or else the picture.
   - Auto-reconnects with exponential backoff (configurable via `-r`).
 
 - **Verbose mode (`-v`)**
@@ -462,7 +557,9 @@ t=0s   t=1s   t=2s   t=4s   t=8s   ...   (cap ~60s)
 
 ## Limitations
 
-- **Plain text only** (no rich text or images)
+- **Plain text and pictures** (no rich text, no files); a clipboard holding both sends the text
+- **Pictures**: macOS reads PNG or TIFF and writes PNG (via `osascript`); Linux needs `wl-paste`/`wl-copy` or `xclip` with `image/png`; Windows sends and receives text only
+- Old leaves and hubs without `MT_IMAGE` simply drop pictures
 - **No encryption or authentication** → use only on trusted local networks
 - **Per-message payload limit: 16.777.215 bytes** (current v1 frame format)
   > Longer clipboard texts will be truncated by the current implementation.

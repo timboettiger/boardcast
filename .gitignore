@@ -1,2 +1,3 @@
 /boardcast
 *.o
+/build/
