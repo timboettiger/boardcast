@@ -12,8 +12,8 @@ resource 'FREF' (128) { 'APPL', 0, "" };
 data 'BcSb' (0, "Owner resource") { $"00" };
 
 resource 'vers' (1) {
-    0x00, 0x31, release, 0x00, verUS,
-    "0.3.1", "0.3.1, (C) 2025 Tim B\0x9Attiger"
+    0x00, 0x40, release, 0x00, verUS,
+    "0.4.0", "0.4.0, (C) 2025 Tim B\0x9Attiger"
 };
 
 /* No window, no menu: only in the background; quit by Apple Event. */

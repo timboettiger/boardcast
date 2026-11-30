@@ -1,0 +1,104 @@
+name: Release
+
+# A tag v* builds Boardcast for Linux, Windows and macOS and puts the
+# binaries on a draft release of that tag. The classic Mac OS files are
+# built with Retro68 (make mac) and added to the draft before it is published.
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (static, musl)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src alpine:3.20 sh -c \
+            "apk add --no-cache build-base >/dev/null && make linux LDFLAGS=-static"
+          file boardcast
+          ./boardcast --version
+          tar czf boardcast-linux-${{ matrix.arch }}.tar.gz boardcast README.md LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: boardcast-linux-${{ matrix.arch }}.tar.gz
+
+  windows-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (MinGW-w64)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64 >/dev/null
+          make mingw CC=x86_64-w64-mingw32-gcc LDFLAGS=-static
+          file boardcast.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: boardcast.exe
+
+  windows-test:
+    needs: windows-build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-exe
+      - name: Run
+        shell: bash
+        run: |
+          ./boardcast.exe --version
+          7z a boardcast-windows-x86_64.zip boardcast.exe README.md LICENSE >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: boardcast-windows-x86_64.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (universal: arm64 + x86_64)
+        run: |
+          make darwin CFLAGS="-arch arm64 -arch x86_64 -mmacosx-version-min=10.13"
+          lipo -info boardcast
+          ./boardcast --version
+          tar czf boardcast-macos-universal.tar.gz boardcast README.md LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: boardcast-macos-universal.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [ linux, windows-test, macos ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft \
+              --title "Boardcast ${GITHUB_REF_NAME#v}" --notes "Draft"
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber \
+            dist/*.tar.gz dist/*.zip

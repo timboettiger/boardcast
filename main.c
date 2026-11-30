@@ -119,7 +119,7 @@ typedef int sock_t;
 #endif
 
 /* ====== Config ====== */
-#define BOARDCAST_VERSION "0.3.1"
+#define BOARDCAST_VERSION "0.4.0"
 #define BOARDCAST_YEAR    "2025"
 #define BOARDCAST_AUTHOR  "Tim Böttiger"
 #define BOARDCAST_LICENSE "MIT License"

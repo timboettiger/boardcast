@@ -9,7 +9,7 @@
 #include <Multiverse.h>
 #include "bc_shared.h"
 
-#define BC_VERSION "0.3.1"
+#define BC_VERSION "0.4.0"
 
 typedef struct {
     /** A new status line (also published in the shared block). */
