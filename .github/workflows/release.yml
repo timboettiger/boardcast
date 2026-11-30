@@ -1,13 +1,20 @@
 name: Release
 
 # A tag v* builds Boardcast for Linux, Windows, macOS and classic Mac OS
-# (68k, with a slim Retro68 that is cached between runs) and puts the files
-# on a draft release of that tag, to be published by hand.
+# (68k, with Retro68 from a pinned Docker image, or by hand with our own slim
+# Retro68 build as a backup) and puts the files on a draft release of that
+# tag, to be published by hand.
 
 on:
   push:
     tags: [ "v*" ]
   workflow_dispatch:
+    inputs:
+      retro68:
+        description: "Retro68 for the classic Mac files"
+        type: choice
+        options: [ docker, script ]
+        default: docker
 
 permissions:
   contents: write
@@ -83,18 +90,41 @@ jobs:
           name: macos-universal
           path: boardcast-macos-universal.tar.gz
 
+  # Retro68 from its author's Docker image, pinned to one build (2026-11-10)
   classic-mac:
+    if: inputs.retro68 != 'script'
+    runs-on: ubuntu-latest
+    container: ghcr.io/autc04/retro68@sha256:96ae710e8c80ac92a90da19598115a572ed6a50143b713ef7444fadc0ea0fef9
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq make cmake python3 zip >/dev/null
+      - name: Build (68k, System 7)
+        run: packaging/macintosh/ci/package.sh /Retro68-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: classic-mac-68k
+          path: |
+            boardcast-classic-mac-68k.dsk
+            boardcast-classic-mac-68k-macbinary.zip
+
+  # The backup: a slim Retro68 built by our own script (about 17 minutes),
+  # then kept in the cache while it is used. Run the workflow by hand with
+  # "retro68: script" to take this way.
+  classic-mac-script:
+    if: inputs.retro68 == 'script'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential cmake ninja-build bison flex texinfo ruby \
+          sudo apt-get install -y -qq build-essential cmake ninja-build bison flex texinfo ruby zip \
             libgmp-dev libmpfr-dev libmpc-dev libboost-dev libboost-filesystem-dev \
             libboost-program-options-dev libboost-wave-dev libboost-thread-dev \
             libboost-regex-dev libboost-test-dev >/dev/null
-      # The slim Retro68 is built once and then comes from the cache
       - id: cache
         uses: actions/cache@v4
         with:
@@ -104,14 +134,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: packaging/macintosh/ci/build-retro68.sh ~/retro68
       - name: Build (68k, System 7)
-        run: |
-          make mac RETRO68=$HOME/retro68
-          ~/retro68/toolchain/bin/hmount build/mac/Boardcast-System7.dsk >/dev/null
-          ~/retro68/toolchain/bin/hls -l
-          ~/retro68/toolchain/bin/humount >/dev/null
-          cp build/mac/Boardcast-System7.dsk boardcast-classic-mac-68k.dsk
-          (cd build/mac && zip -q -j ../../boardcast-classic-mac-68k-macbinary.zip \
-            Boardcast.bin BoardcastBackground.bin BoardcastStrip.bin ../../LICENSE)
+        run: packaging/macintosh/ci/package.sh ~/retro68
       - uses: actions/upload-artifact@v4
         with:
           name: classic-mac-68k
@@ -120,8 +143,9 @@ jobs:
             boardcast-classic-mac-68k-macbinary.zip
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [ linux, windows-test, macos, classic-mac ]
+    # one of the two classic Mac jobs is skipped, which must not stop this one
+    if: startsWith(github.ref, 'refs/tags/') && !failure() && !cancelled()
+    needs: [ linux, windows-test, macos, classic-mac, classic-mac-script ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
