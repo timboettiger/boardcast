@@ -240,6 +240,12 @@ Build it with [Retro68](https://github.com/autc04/Retro68):
 make mac RETRO68=path/to/Retro68-build
 ```
 
+No Retro68 yet? `packaging/macintosh/ci/build-retro68.sh DIR` builds a slim
+one (68k only: no PowerPC, no Carbon, no sample apps) from the tested Retro68
+commit into `DIR`, then `make mac RETRO68=DIR`. The release workflow does the
+same on GitHub and caches the toolchain, so only its first run builds it
+(about 17 minutes; later runs take under a minute).
+
 `build/mac/Boardcast-System7.dsk` (an 800K disk image) holds three parts,
 each with the Boardcast icon (a clipboard sending waves,
 `packaging/macintosh/icon/make_icon.py`):
