@@ -1,8 +1,8 @@
 name: Release
 
-# A tag v* builds Boardcast for Linux, Windows and macOS and puts the
-# binaries on a draft release of that tag. The classic Mac OS files are
-# built with Retro68 (make mac) and added to the draft before it is published.
+# A tag v* builds Boardcast for Linux, Windows, macOS and classic Mac OS
+# (68k, with a slim Retro68 that is cached between runs) and puts the files
+# on a draft release of that tag, to be published by hand.
 
 on:
   push:
@@ -83,9 +83,45 @@ jobs:
           name: macos-universal
           path: boardcast-macos-universal.tar.gz
 
+  classic-mac:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake ninja-build bison flex texinfo ruby \
+            libgmp-dev libmpfr-dev libmpc-dev libboost-dev libboost-filesystem-dev \
+            libboost-program-options-dev libboost-wave-dev libboost-thread-dev \
+            libboost-regex-dev libboost-test-dev >/dev/null
+      # The slim Retro68 is built once and then comes from the cache
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/retro68
+          key: retro68-ubuntu-24.04-${{ hashFiles('packaging/macintosh/ci/build-retro68.sh') }}
+      - name: Retro68 (68k only)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: packaging/macintosh/ci/build-retro68.sh ~/retro68
+      - name: Build (68k, System 7)
+        run: |
+          make mac RETRO68=$HOME/retro68
+          ~/retro68/toolchain/bin/hmount build/mac/Boardcast-System7.dsk >/dev/null
+          ~/retro68/toolchain/bin/hls -l
+          ~/retro68/toolchain/bin/humount >/dev/null
+          cp build/mac/Boardcast-System7.dsk boardcast-classic-mac-68k.dsk
+          (cd build/mac && zip -q -j ../../boardcast-classic-mac-68k-macbinary.zip \
+            Boardcast.bin BoardcastBackground.bin BoardcastStrip.bin ../../LICENSE)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: classic-mac-68k
+          path: |
+            boardcast-classic-mac-68k.dsk
+            boardcast-classic-mac-68k-macbinary.zip
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [ linux, windows-test, macos ]
+    needs: [ linux, windows-test, macos, classic-mac ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -101,4 +137,4 @@ jobs:
             gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft \
               --title "Boardcast ${GITHUB_REF_NAME#v}" --notes "Draft"
           gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber \
-            dist/*.tar.gz dist/*.zip
+            dist/*.tar.gz dist/*.zip dist/*.dsk
