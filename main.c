@@ -491,16 +491,15 @@ struct client { sock_t s; int alive; sid_t sid; };
 static sid_t generate_random_sid(void)
 {
     unsigned seed = (unsigned)time(NULL);
-#ifndef CLASSIC_MAC
-    seed ^= (unsigned)getpid();
-#endif
 #if defined(_WIN32)
+    seed ^= (unsigned)GetCurrentProcessId();
     seed ^= (unsigned)GetTickCount();
 #else
     {
         struct timeval tv;
         gettimeofday(&tv, NULL);
         seed ^= (unsigned)(tv.tv_usec);
+        seed ^= (unsigned)getpid();
     }
 #endif
     srand(seed);
